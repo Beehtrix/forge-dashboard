@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
 	"strconv"
 	"sync"
@@ -488,6 +489,37 @@ func TestGitHub_Disconnect_RevokesTheGrantOnceBeforeDeletingThePair(t *testing.T
 		token: "ghu-1", stillStored: true,
 	}, calls[0])
 	assert.Nil(t, store.current())
+}
+
+// httptest.Server.Close() calls CloseIdleConnections on
+// http.DefaultTransport. A 204 goes back into the idle pool before the caller
+// has it, so on a shared transport another test's cleanup loses the answer.
+func TestGitHub_Disconnect_ClosingTheDefaultTransportDoesNotLoseTheRevocation(t *testing.T) {
+	t.Parallel()
+
+	gh := newFakeGitHub(t)
+	conn, store := linkedGitHub(t, gh, time.Now().Add(time.Hour))
+	returned := make(chan struct{})
+	ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
+		// Runs between the connection going idle and the answer being handed
+		// over. A lost answer lets Disconnect return and ends the wait early.
+		PutIdleConn: func(error) {
+			http.DefaultTransport.(*http.Transport).CloseIdleConnections()
+			select {
+			case <-returned:
+			case <-time.After(time.Second):
+			}
+		},
+	})
+
+	err := conn.DisconnectWith(ctx, func(ctx context.Context) error {
+		close(returned)
+
+		return store.DeleteOAuthToken(ctx, "github")
+	})
+
+	require.NoError(t, err)
+	assert.Len(t, gh.grantCalls(), 1)
 }
 
 func TestGitHub_Disconnect_RevokesWithAFreshTokenWhenTheStoredOneExpired(t *testing.T) {

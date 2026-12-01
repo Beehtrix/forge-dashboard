@@ -20,7 +20,20 @@ const httpTimeout = 30 * time.Second
 // points. A redirect is returned as the answer, which fails the exchange.
 var client = &http.Client{
 	Timeout:       httpTimeout,
+	Transport:     ownTransport(),
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+// ownTransport is a copy of http.DefaultTransport with its own connection
+// pool. Closing the default's idle connections, as every httptest.Server.Close
+// does, can lose the answer to a request under way: a 204 goes back into the
+// pool before the caller has it, and a revocation is not sent twice.
+func ownTransport() http.RoundTripper {
+	if t, ok := http.DefaultTransport.(*http.Transport); ok {
+		return t.Clone()
+	}
+
+	return http.DefaultTransport
 }
 
 // withClient makes oauth2's token calls on ctx use client.
