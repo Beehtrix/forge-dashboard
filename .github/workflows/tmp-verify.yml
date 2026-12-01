@@ -1,0 +1,72 @@
+name: tmp-verify
+on:
+  push:
+    branches: ['tmp/**']
+permissions:
+  contents: read
+env:
+  LEFTHOOK: 0
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container:
+      image: ghcr.io/alrayyes/ci-playwright:1.65.1@sha256:6cf8c9c09d45cecf6e6ae9482c4b69e8c4fe63d9284abecc1ef43ebe841cb890
+      options: --ipc=host --init
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - run: bun install --frozen-lockfile
+      - run: (cd web && bunx svelte-kit sync && bun run types)
+      - run: mv ci-tmp /tmp/ci-tmp && rm .github/workflows/tmp-verify.yml
+      - name: format
+        run: |
+          bunx biome check --write web/src/lib/features/rows/index.ts web/src/lib/features/rows/stack-group.component.ts
+          bunx prettier --write web/src/lib/Dashboard.svelte web/src/lib/features/rows/StackGroup.svelte ARCHITECTURE.md openspec/changes/split-frontend-by-feature/design.md
+          git diff --exit-code -- web ARCHITECTURE.md openspec
+      - name: static checks and unit tests
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          bun run check:web
+          bun run check:tests
+          bun run lint:layers
+          bun run format:check
+          bun run lint:js
+          bun test web/src
+      - name: component tests
+        if: ${{ !cancelled() }}
+        run: bun run test:components
+      - name: build both
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          bun run build:web
+          go build -tags e2e -o /tmp/fd-new ./cmd/forge-dashboard
+          git worktree add /tmp/old 63e1787f
+          (cd /tmp/old && bun install --frozen-lockfile && bun run build:web && go build -tags e2e -o /tmp/fd-old ./cmd/forge-dashboard)
+          sed -i "s#const singleUserSpecs = \[#&\n  '**/zz-row-compare.spec.ts',#" playwright.config.ts
+          cp /tmp/ci-tmp/zz-row-compare.spec.ts tests/
+      - name: draw with the old build
+        if: ${{ !cancelled() }}
+        run: E2E_BINARY=/tmp/fd-old COMPARE_OUT=/tmp/out-old bunx playwright test zz-row-compare --workers=2 --reporter=list
+      - name: draw with the old build again, to show what is noise
+        if: ${{ !cancelled() }}
+        run: E2E_BINARY=/tmp/fd-old COMPARE_OUT=/tmp/out-old2 bunx playwright test zz-row-compare --workers=2 --reporter=list
+      - name: draw with the new build
+        if: ${{ !cancelled() }}
+        run: E2E_BINARY=/tmp/fd-new COMPARE_OUT=/tmp/out-new bunx playwright test zz-row-compare --workers=2 --reporter=list
+      - name: old against old
+        if: ${{ !cancelled() }}
+        run: bun /tmp/ci-tmp/compare.ts /tmp/out-old /tmp/out-old2
+      - name: old against new
+        if: ${{ !cancelled() }}
+        run: bun /tmp/ci-tmp/compare.ts /tmp/out-old /tmp/out-new
+      - name: existing list and grouping specs on the new build
+        if: ${{ !cancelled() }}
+        run: E2E_BINARY=/tmp/fd-new bunx playwright test tests/pagination-focus.spec.ts tests/pager-stepper.spec.ts tests/dashboard.spec.ts tests/hit-areas.spec.ts tests/filter-every-control.spec.ts tests/stacked-prs.spec.ts tests/issue-hide-title-regex.spec.ts tests/filter-bar-single-row.spec.ts tests/filter-bar-one-control.spec.ts tests/filter-stale-forge-pick.spec.ts tests/forgejo-auto-merge.spec.ts tests/pr-repo-column-width.spec.ts tests/repo-author-multi-select.spec.ts tests/pr-list-columns.spec.ts tests/rate-limit-actions.spec.ts tests/stable-rows.spec.ts --workers=2 --reporter=list
