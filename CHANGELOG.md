@@ -1,5 +1,19 @@
 # Changelog
 
+## [9.149.13](https://github.com/alrayyes/forge-dashboard/compare/v9.149.12...v9.149.13) (2026-12-02)
+
+
+### Bug Fixes
+
+* say the forge answered with an error when a queued action gives up on a server error ([#5442](https://github.com/alrayyes/forge-dashboard/issues/5442)) ([5f1ef26](https://github.com/alrayyes/forge-dashboard/commit/5f1ef26af8430c49c5e6369a944a5e9f6a85ea53)), closes [#5437](https://github.com/alrayyes/forge-dashboard/issues/5437)
+
+## [9.149.12](https://github.com/alrayyes/forge-dashboard/compare/v9.149.11...v9.149.12) (2026-12-02)
+
+
+### Bug Fixes
+
+* **github:** list the required checks when none has reported ([#5441](https://github.com/alrayyes/forge-dashboard/issues/5441)) ([7294f33](https://github.com/alrayyes/forge-dashboard/commit/7294f3361331f3dff58894839436eeb3375b8c07)), closes [#5160](https://github.com/alrayyes/forge-dashboard/issues/5160)
+
 ## [9.149.11](https://github.com/alrayyes/forge-dashboard/compare/v9.149.10...v9.149.11) (2026-12-01)
 
 

@@ -974,12 +974,13 @@ func (c *Client) DeletePullRequestBranch(ctx context.Context, owner, name string
 
 	branchPath := fmt.Sprintf("/repos/%s/%s/branches/%s", owner, name, branch)
 	slog.Debug("github request", "method", http.MethodGet, "url", branchPath)
-	found, resp, err := c.restClient.Repositories.GetBranch(ctx, owner, name, branch, 0)
+	found, resp, err := c.getBranch(ctx, owner, name, branch)
 	switch {
 	case resp != nil && resp.StatusCode == http.StatusNotFound:
 		return dashboard.BranchDeletion{Outcome: dashboard.BranchDeleted}
 	case err != nil:
-		slog.Warn("reading the branch before deleting it failed", "repo", owner+"/"+name, "branch", branch, "error", err)
+		slog.Warn("reading the branch before deleting it failed", "repo", owner+"/"+name, "branch", branch,
+			"error", c.restError(ctx, http.MethodGet, branchPath, err))
 
 		return failed
 	}
@@ -4592,10 +4593,9 @@ func (c *Client) ListChecks(ctx context.Context, owner, name string, number int)
 	runs := c.headWorkflowRuns(ctx, owner, name, sha, false)
 	held := slices.Clone(runs.checks)
 	failed := slices.Clone(runs.failed)
-	var missing []string
-	if len(checks)+len(held)+len(failed) > 0 {
-		missing = c.markRequired(ctx, owner, name, pr.GetBase().GetRef(), checks)
-	}
+	// Asked even when nothing reported at all: a just-opened pull request
+	// still waits for its required checks, as the row says (#5160).
+	missing := c.markRequired(ctx, owner, name, pr.GetBase().GetRef(), checks)
 	// Appended after markRequired on purpose: a held run is named after its
 	// workflow, which protection never lists (it lists job names), so marking
 	// it would file it under Advisory when it is what blocks the merge. It is
