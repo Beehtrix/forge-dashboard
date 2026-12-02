@@ -50,10 +50,10 @@ const defaultBaseURL = "https://api.github.com"
 const perPage = 100
 
 // itemsPerRepo bounds how many open pull requests/issues/labels the
-// GraphQL query fetches per repository in one page. Generous for a
-// personal or small-team account; a repo with more open items than this
-// undercounts rather than paginating a second, nested dimension — a
-// tradeoff worth revisiting if it ever bites a real account.
+// GraphQL query fetches per repository in one page. A repo with more open
+// pull requests than this is read in full on its own, a page of this size
+// at a time (#5425); each node carries checks, so the page stays at this
+// bound rather than growing. Issues still stop at one page (#5424).
 const itemsPerRepo = 50
 
 // appRepoBatchSize bounds how many repos' pull requests/issues one
@@ -2183,7 +2183,13 @@ type graphqlRepo struct {
 	} `json:"owner"`
 	// LatestRelease is the newest published release, null for none.
 	LatestRelease *graphqlRelease `json:"latestRelease"`
-	PullRequests  struct {
+	// PullRequestsTotal is the repo's own true current open-PR count,
+	// queried alongside the paged PullRequests connection so a first poll
+	// whose page is short can fall back to a full read (#5425).
+	PullRequestsTotal struct {
+		TotalCount int `json:"totalCount"`
+	} `json:"pullRequestsTotal"`
+	PullRequests struct {
 		Nodes []graphqlPullRequest `json:"nodes"`
 	} `json:"pullRequests"`
 	// IssuesTotal is the repo's own true current open-issue count,
@@ -2272,6 +2278,9 @@ query($cursor: String, $since: DateTime) {
         openGraphImageUrl
         owner {
           login
+        }
+        pullRequestsTotal: pullRequests(states: OPEN) {
+          totalCount
         }
         pullRequests(states: OPEN, first: %[1]d, orderBy: {field: CREATED_AT, direction: DESC}) {
           nodes {
@@ -2412,6 +2421,9 @@ var reposQuery = fmt.Sprintf(reposQueryTemplate, itemsPerRepo, defaultBranchSele
 const appRepoFieldsTemplate = `
     usesCustomOpenGraphImage
     openGraphImageUrl
+    pullRequestsTotal: pullRequests(states: OPEN) {
+      totalCount
+    }
     pullRequests(states: OPEN, first: %[1]d, orderBy: {field: CREATED_AT, direction: DESC}) {
       nodes {
         number
@@ -3311,28 +3323,36 @@ func (c *Client) fetchViaGraphQL(ctx context.Context) dashboard.Result {
 // appendFetched adds the pull requests, issues and main branches of the repos
 // this refresh read, then settles the checks those pull requests left open.
 func (c *Client) appendFetched(ctx context.Context, res *dashboard.Result, fetched []graphqlRepo, issuesByRepo map[string][]dashboard.Issue, advisories map[string]*dashboard.Advisories) {
+	fullPRs := c.completeOpenPullRequests(ctx, fetched)
 	var behindChecks []behindCheck
 	var unreported []missingRequiredCheck
 	var nodes []graphqlPullRequest
 	for _, r := range fetched {
+		fullName := r.Owner.Login + "/" + r.Name
+		if _, ok := fullPRs[fullName]; ok {
+			continue
+		}
 		nodes = append(nodes, r.PullRequests.Nodes...)
 	}
 	c.dropReplacedCancelled(ctx, nodes)
 	for _, r := range fetched {
 		fullName := r.Owner.Login + "/" + r.Name
-
-		for _, p := range r.PullRequests.Nodes {
-			c.notePullRequestStatuses(fullName, p)
-			res.PullRequests = append(res.PullRequests, mapPullRequest(fullName, p))
-			unreported = appendUnreported(unreported, res.PullRequests, r.Owner.Login, r.Name, p)
-			if ambiguousMergeState(p.MergeStateStatus) {
-				behindChecks = append(behindChecks, behindCheck{
-					prIndex: len(res.PullRequests) - 1,
-					owner:   r.Owner.Login,
-					name:    r.Name,
-					number:  p.Number,
-					headOid: p.HeadRefOid,
-				})
+		if prs, ok := fullPRs[fullName]; ok {
+			res.PullRequests = append(res.PullRequests, prs...)
+		} else {
+			for _, p := range r.PullRequests.Nodes {
+				c.notePullRequestStatuses(fullName, p)
+				res.PullRequests = append(res.PullRequests, mapPullRequest(fullName, p))
+				unreported = appendUnreported(unreported, res.PullRequests, r.Owner.Login, r.Name, p)
+				if ambiguousMergeState(p.MergeStateStatus) {
+					behindChecks = append(behindChecks, behindCheck{
+						prIndex: len(res.PullRequests) - 1,
+						owner:   r.Owner.Login,
+						name:    r.Name,
+						number:  p.Number,
+						headOid: p.HeadRefOid,
+					})
+				}
 			}
 		}
 		res.Issues = append(res.Issues, issuesByRepo[fullName]...)
@@ -3342,6 +3362,43 @@ func (c *Client) appendFetched(ctx context.Context, res *dashboard.Result, fetch
 	c.resolveAmbiguousBehind(ctx, res.PullRequests, behindChecks)
 	c.settleUnreportedRequiredChecks(ctx, res.PullRequests, unreported)
 	c.annotateUpToDateRule(ctx, res.PullRequests)
+}
+
+// completeOpenPullRequests reads a repository in full when the batched page
+// held fewer open pull requests than the repository's own count (#5425).
+// A failed full read leaves that repository out rather than keeping the short
+// page.
+func (c *Client) completeOpenPullRequests(ctx context.Context, fetched []graphqlRepo) map[string][]dashboard.PullRequest {
+	result := make(map[string][]dashboard.PullRequest)
+	var mu sync.Mutex
+	sem := make(chan struct{}, dashboard.DefaultMaxConcurrency)
+	var wg sync.WaitGroup
+
+	for _, r := range fetched {
+		if r.PullRequestsTotal.TotalCount <= len(r.PullRequests.Nodes) {
+			continue
+		}
+		fullName := r.Owner.Login + "/" + r.Name
+		wg.Add(1)
+		go func(r graphqlRepo, fullName string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			prs, _, err := c.FetchRepo(ctx, r.Owner.Login, r.Name, fullName)
+			if err != nil {
+				slog.Warn("open pull request page fallback refetch failed", "forge", dashboard.ForgeGitHub, "repo", fullName, "error", err)
+
+				return
+			}
+			mu.Lock()
+			result[fullName] = prs
+			mu.Unlock()
+		}(r, fullName)
+	}
+	wg.Wait()
+
+	return result
 }
 
 func namesOf(repos []probedRepo) []string {
@@ -3830,6 +3887,10 @@ query($owner: String!, $name: String!) {
   rateLimit { cost }
   repository(owner: $owner, name: $name) {
     pullRequests(states: OPEN, first: %[1]d, orderBy: {field: CREATED_AT, direction: DESC}) {
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
       nodes {
 %[2]s
       }
@@ -3851,6 +3912,27 @@ query($owner: String!, $name: String!) {
         }
         createdAt
         updatedAt
+      }
+    }
+  }
+}
+`
+
+// pullRequestsPageQueryTemplate reads the pages of a repository's open pull
+// requests that follow the first one repoQuery returns (#5425). Each page is
+// itemsPerRepo wide — the same bound as the first page — because every node
+// carries checks and nested review data.
+const pullRequestsPageQueryTemplate = `
+query($owner: String!, $name: String!, $after: String!) {
+  rateLimit { cost }
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: OPEN, first: %[1]d, after: $after, orderBy: {field: CREATED_AT, direction: DESC}) {
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
+      nodes {
+%[2]s
       }
     }
   }
@@ -3957,15 +4039,25 @@ const pullRequestFields = `        number
 
 var repoQuery = fmt.Sprintf(repoQueryTemplate, itemsPerRepo, pullRequestFields)
 
+var pullRequestsPageQuery = fmt.Sprintf(pullRequestsPageQueryTemplate, itemsPerRepo, pullRequestFields)
+
 type repoQueryResponse struct {
 	Repository *struct {
-		PullRequests struct {
-			Nodes []graphqlPullRequest `json:"nodes"`
-		} `json:"pullRequests"`
-		Issues struct {
+		PullRequests graphqlPullRequestsPage `json:"pullRequests"`
+		Issues       struct {
 			Nodes []graphqlIssue `json:"nodes"`
 		} `json:"issues"`
 	} `json:"repository"`
+}
+
+// graphqlPullRequestsPage is one page of a repository's pullRequests
+// connection, with the cursor of the page after it when there is one.
+type graphqlPullRequestsPage struct {
+	PageInfo struct {
+		HasNextPage bool   `json:"hasNextPage"`
+		EndCursor   string `json:"endCursor"`
+	} `json:"pageInfo"`
+	Nodes []graphqlPullRequest `json:"nodes"`
 }
 
 // mapPullRequests maps one repo's pull request nodes and settles what the
@@ -4031,7 +4123,23 @@ func (c *Client) FetchRepo(ctx context.Context, owner, name, fullName string) ([
 		return nil, nil, fmt.Errorf("github: graphql: repository %s not found: %w", fullName, errRepositoryNotFound)
 	}
 
-	prs := c.mapPullRequests(ctx, owner, name, fullName, resp.Repository.PullRequests.Nodes)
+	prNodes := append([]graphqlPullRequest(nil), resp.Repository.PullRequests.Nodes...)
+	// A repository with more open pull requests than one page holds: read the
+	// rest instead of dropping the older ones (#5425).
+	page := resp.Repository.PullRequests.PageInfo
+	for page.HasNextPage && page.EndCursor != "" {
+		var next repoQueryResponse
+		vars := map[string]any{"owner": owner, "name": name, "after": page.EndCursor}
+		if err := c.graphqlDo(ctx, pullRequestsPageQuery, vars, &next); err != nil {
+			return nil, nil, err
+		}
+		if next.Repository == nil {
+			return nil, nil, fmt.Errorf("github: graphql: repository %s not found: %w", fullName, errRepositoryNotFound)
+		}
+		prNodes = append(prNodes, next.Repository.PullRequests.Nodes...)
+		page = next.Repository.PullRequests.PageInfo
+	}
+	prs := c.mapPullRequests(ctx, owner, name, fullName, prNodes)
 	issues := make([]dashboard.Issue, 0, len(resp.Repository.Issues.Nodes))
 	for _, i := range resp.Repository.Issues.Nodes {
 		issues = append(issues, mapIssue(fullName, i))

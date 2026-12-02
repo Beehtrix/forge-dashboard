@@ -1,5 +1,11 @@
 # Pull request pages
 
+Every open pull request of a tracked GitHub repository is listed, however many
+there are. The poll reads the newest 50 of each repository, and a repository
+with more open than that is read again on its own, a page of 50 at a time,
+which costs one more request per page. Each page carries that pull request's
+checks, so the page size stays at 50 rather than growing.
+
 ## Pull request details
 
 Clicking a pull request row, anywhere on it, opens a pop-up. The row's title is

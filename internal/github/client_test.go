@@ -49,14 +49,14 @@ func readGraphQLRequest(t *testing.T, r *http.Request) graphqlRequestBody {
 // TestFetch_QueriesNewestPullRequestsAndIssuesFirst is a regression test
 // for a real bug: GitHub's GraphQL schema defaults an issues/pullRequests
 // connection's order to CREATED_AT ascending — oldest first — when no
-// orderBy is given. itemsPerRepo (50) is a hard page cap with no further
-// pagination, so on a repo with 50+ open items, "oldest first" silently
-// drops everything newer than the 50th-oldest, including whatever a
-// webhook just fired for. Asserting on the query text itself, not a
-// fixture server's response ordering: this repo's own fake server just
-// returns whatever JSON a test hands it, so it can't reproduce GitHub's
-// real default-ordering behavior — the only way to prove the fix is to
-// confirm the client actually asks for descending order, trusting
+// orderBy is given. The first page is itemsPerRepo (50) newest-first; pull
+// requests page on past that (#5425), so "oldest first" would still put the
+// wrong end of the list on the first page and delay (or hide, for issues)
+// whatever a webhook just fired for. Asserting on the query text itself,
+// not a fixture server's response ordering: this repo's own fake server
+// just returns whatever JSON a test hands it, so it can't reproduce
+// GitHub's real default-ordering behavior — the only way to prove the fix
+// is to confirm the client actually asks for descending order, trusting
 // GitHub's own docs for what happens without it.
 func TestFetch_QueriesNewestPullRequestsAndIssuesFirst(t *testing.T) {
 	t.Parallel()
